@@ -791,6 +791,103 @@ class ArchiveAnalyzerTest {
         assertFalse(extractNestedPackages(model).stream()
                 .anyMatch(e -> "independent".equals(((ArtifactCoords) e.ref()).artifactId())),
                 "independent JAR should NOT be reclassified as nested");
+        // laid out at the assembly root, among everything else: no directory
+        // of its own, so the WAR only carried its files
+        PackageComponent war = packageNamed(model, "root-war");
+        assertTrue(war.excluded(), "an archive laid out at the root is a carrier");
+        assertNull(war.archivePath());
+    }
+
+    @Test
+    void explodedArchiveIsShippedAtItsDirectoryWithoutTheArchiveHash() throws Exception {
+        Path nestedJar = createJarWithPomProperties("lib-1.0.jar", "org.nested", "lib", "1.0", "lib-content");
+        Path res = createTestFile("index.html", "<html>exploded</html>");
+        Path warFile = tempDir.resolve("app-1.0.war");
+        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(warFile))) {
+            jos.putNextEntry(new JarEntry("index.html"));
+            jos.write(Files.readAllBytes(res));
+            jos.closeEntry();
+            jos.putNextEntry(new JarEntry("WEB-INF/lib/lib-1.0.jar"));
+            jos.write(Files.readAllBytes(nestedJar));
+            jos.closeEntry();
+        }
+        when(project.getArtifacts()).thenReturn(Set.of(
+                createArtifact("org.example", "app", "1.0", "war", warFile.toFile())));
+
+        AssemblyComponents model = createAnalyzer().analyze(List.of(
+                new FileEntry("deployments/app.war/index.html", SbomUtils.computeHash(digest, res)),
+                new FileEntry("deployments/app.war/WEB-INF/lib/lib-1.0.jar", SbomUtils.computeHash(digest, nestedJar))),
+                null);
+
+        PackageComponent war = packageNamed(model, "app");
+        assertEquals("deployments/app.war/", war.archivePath());
+        assertNull(war.hash(), "the archive's hash describes bytes that are not shipped");
+        assertFalse(war.excluded());
+        assertTrue(isNestedUnder(model, "lib", "app"), "the WAR contains its jars");
+        assertTrue(model.dependencyEdges().isEmpty(), "containment is not a dependency");
+    }
+
+    @Test
+    void archiveWhoseWrapperDirectoryWasDroppedIsAnExcludedCarrier() throws Exception {
+        // like keycloak-client-cli-dist: tools/bin/* lands in the shared bin/
+        Path toolJar = createJarWithPomProperties("tool-1.0.jar", "org.tool", "tool", "1.0", "tool-content");
+        Path script = createTestFile("tool.sh", "#!/bin/sh\nexec java -jar tool.jar\n");
+        Path zipFile = tempDir.resolve("tools-1.0.zip");
+        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(zipFile))) {
+            jos.putNextEntry(new JarEntry("tools/bin/tool.sh"));
+            jos.write(Files.readAllBytes(script));
+            jos.closeEntry();
+            jos.putNextEntry(new JarEntry("tools/bin/client/tool-1.0.jar"));
+            jos.write(Files.readAllBytes(toolJar));
+            jos.closeEntry();
+        }
+        Artifact zipArtifact = createArtifact("org.example", "tools", "1.0", "zip", zipFile.toFile());
+        when(project.getArtifacts()).thenReturn(Set.of(zipArtifact));
+
+        AssemblyComponents model = createAnalyzer().analyze(List.of(
+                new FileEntry("bin/tool.sh", SbomUtils.computeHash(digest, script)),
+                new FileEntry("bin/client/tool-1.0.jar", SbomUtils.computeHash(digest, toolJar))),
+                null);
+
+        PackageComponent zip = packageNamed(model, "tools");
+        assertTrue(zip.excluded(), "the zip's files were spread across the assembly");
+        assertNull(zip.archivePath());
+        assertEquals(SbomUtils.computeHash(digest, zipFile), zip.hash(),
+                "the carrier is the artifact: it keeps the artifact's hash");
+        assertTrue(zip.nested().isEmpty(), "an archive that is not shipped contains nothing");
+        PackageComponent tool = packageNamed(model, "tool");
+        assertEquals("bin/client/tool-1.0.jar", tool.archivePath(), "what it carried is shipped at the top level");
+        FileComponent toolSh = extractFileComponents(model).stream()
+                .filter(f -> "bin/tool.sh".equals(f.archivePath())).findFirst().orElseThrow();
+        assertEquals(Set.of(new DependencyEdge(zip.id(), tool.id()), new DependencyEdge(zip.id(), toolSh.id())),
+                Set.copyOf(model.dependencyEdges()),
+                "edges from the carrier record where the jar and the unidentified script came from");
+    }
+
+    @Test
+    void archiveWithAMovedEntryIsACarrier() throws Exception {
+        Path a = createTestFile("a.txt", "a-content");
+        Path b = createTestFile("b.txt", "b-content");
+        Path warFile = tempDir.resolve("moved-1.0.war");
+        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(warFile))) {
+            jos.putNextEntry(new JarEntry("a.txt"));
+            jos.write(Files.readAllBytes(a));
+            jos.closeEntry();
+            jos.putNextEntry(new JarEntry("conf/b.txt"));
+            jos.write(Files.readAllBytes(b));
+            jos.closeEntry();
+        }
+        when(project.getArtifacts()).thenReturn(Set.of(
+                createArtifact("org.example", "moved", "1.0", "war", warFile.toFile())));
+
+        AssemblyComponents model = createAnalyzer().analyze(List.of(
+                new FileEntry("web/moved/a.txt", SbomUtils.computeHash(digest, a)),
+                new FileEntry("etc/b.txt", SbomUtils.computeHash(digest, b))),
+                null);
+
+        PackageComponent war = packageNamed(model, "moved");
+        assertTrue(war.excluded(), "one entry left the archive's layout, so no directory is the archive");
+        assertNull(war.archivePath());
     }
 
     @Test
@@ -1006,6 +1103,13 @@ class ArchiveAnalyzerTest {
             }
         }
         return result;
+    }
+
+    /** The top-level package component of the artifact with this artifactId; fails if there is none. */
+    private PackageComponent packageNamed(AssemblyComponents model, String artifactId) {
+        return extractPackageComponents(model).stream()
+                .filter(p -> artifactId.equals(((ArtifactCoords) p.ref()).artifactId()))
+                .findFirst().orElseThrow(() -> new AssertionError("no top-level " + artifactId));
     }
 
     private List<FileComponent> extractFileComponents(AssemblyComponents model) {
