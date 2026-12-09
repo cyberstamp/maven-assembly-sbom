@@ -678,6 +678,110 @@ class BomRendererTest {
     private static final ArtifactCoords SHADED = ArtifactCoords.of("org.a", "shaded", "1.0");
     private static final ArtifactCoords WAR = ArtifactCoords.of("org.z", "war", "1.0");
 
+    private static final ArtifactCoords ZIP = new ArtifactCoords("org.z", "tools", "1.0", "zip", null);
+
+    /** An archive that only carried x into the assembly: described, hashed, not shipped. */
+    private static PackageComponent carrier() {
+        return new PackageComponent(ZIP, null, "hzip", List.of(), List.of(), true, null, null, List.of(), true);
+    }
+
+    @Test
+    void excludedComponentIsRenderedWithExcludedScope() {
+        Bom bom = new BomRenderer().render(modelOf(List.of(carrier())));
+
+        Component zip = topLevel(bom, "tools");
+        assertEquals(Component.Scope.EXCLUDED, zip.getScope());
+        assertEquals("hzip", zip.getHashes().get(0).getValue(), "the carrier keeps the hash of the artifact it is");
+        assertNull(zip.getEvidence(), "the carrier has no location");
+    }
+
+    @Test
+    void rootReachesWhatAnExcludedRootChildCarried() {
+        PackageComponent zip = carrier();
+        PackageComponent x = PackageComponent.of(X, "bin/x.jar", "hx");
+        AssemblyComponents model = modelOf(List.of(zip, x));
+        model.addDependencyEdge(new DependencyEdge(zip.id(), x.id()));
+
+        Map<String, List<String>> deps = dependencyMap(new BomRenderer().render(model));
+
+        String zipRef = ZIP.toPurl().toString(), xRef = X.toPurl().toString();
+        assertEquals(List.of(zipRef, xRef).stream().sorted().toList(), deps.get(MAIN_REF),
+                "x is reached from the root, not only through the carrier, which is not shipped");
+        assertEquals(List.of(xRef), deps.get(zipRef), "the carrier keeps its edge, recording where x came from");
+    }
+
+    @Test
+    void dependentsOfAnExcludedComponentDependOnWhatItCarried() {
+        // y -> zip (excluded) -> x
+        PackageComponent y = PackageComponent.of(Y, "lib/y.jar", "hy");
+        PackageComponent zip = carrier();
+        PackageComponent x = PackageComponent.of(X, "bin/x.jar", "hx");
+        AssemblyComponents model = modelOf(List.of(y, zip, x));
+        model.addDependencyEdge(new DependencyEdge(y.id(), zip.id()));
+        model.addDependencyEdge(new DependencyEdge(zip.id(), x.id()));
+
+        Map<String, List<String>> deps = dependencyMap(new BomRenderer().render(model));
+
+        String zipRef = ZIP.toPurl().toString(), xRef = X.toPurl().toString(), yRef = Y.toPurl().toString();
+        assertEquals(List.of(xRef, zipRef).stream().sorted().toList(), deps.get(yRef));
+        assertEquals(List.of(yRef), deps.get(MAIN_REF), "x is reached through y");
+        assertEquals(List.of(xRef), deps.get(zipRef));
+    }
+
+    @Test
+    void whatACarrierBroughtIsNotLiftedToTheRootWhenSomethingElseDependsOnTheCarrier() {
+        // root -> y -> zip (excluded) -> x, file:bin/x.sh; only y depends on the carrier
+        PackageComponent y = PackageComponent.of(Y, "lib/y.jar", "hy");
+        PackageComponent zip = carrier();
+        PackageComponent x = PackageComponent.of(X, "bin/x.jar", "hx");
+        FileComponent script = new FileComponent("bin/x.sh", "hsh", List.of(), null);
+        AssemblyComponents model = modelOf(List.of(y, zip, x, script));
+        model.addDependencyEdge(new DependencyEdge(y.id(), zip.id()));
+        model.addDependencyEdge(new DependencyEdge(zip.id(), x.id()));
+        model.addDependencyEdge(new DependencyEdge(zip.id(), script.id()));
+
+        Map<String, List<String>> deps = dependencyMap(new BomRenderer().render(model));
+
+        String xRef = X.toPurl().toString(), yRef = Y.toPurl().toString(), zipRef = ZIP.toPurl().toString();
+        assertEquals(List.of("file:bin/x.sh", xRef, zipRef).stream().sorted().toList(), deps.get(yRef),
+                "y, the carrier's dependent, reaches what the carrier brought");
+        assertEquals(List.of(yRef), deps.get(MAIN_REF), "the root reaches it all through y");
+        assertEquals(List.of("file:bin/x.sh", xRef).stream().sorted().toList(), deps.get(zipRef));
+    }
+
+    @Test
+    void chainedExcludedComponentsPassOnWhatTheyCarried() {
+        // y -> zip (excluded) -> inner (excluded) -> x
+        ArtifactCoords innerCoords = new ArtifactCoords("org.z", "inner", "1.0", "zip", null);
+        PackageComponent y = PackageComponent.of(Y, "lib/y.jar", "hy");
+        PackageComponent zip = carrier();
+        PackageComponent inner = new PackageComponent(innerCoords, null, "hinner", List.of(), List.of(), true,
+                null, null, List.of(), true);
+        PackageComponent x = PackageComponent.of(X, "bin/x.jar", "hx");
+        AssemblyComponents model = modelOf(List.of(y, zip, inner, x));
+        model.addDependencyEdge(new DependencyEdge(y.id(), zip.id()));
+        model.addDependencyEdge(new DependencyEdge(zip.id(), inner.id()));
+        model.addDependencyEdge(new DependencyEdge(inner.id(), x.id()));
+
+        Map<String, List<String>> deps = dependencyMap(new BomRenderer().render(model));
+
+        String xRef = X.toPurl().toString(), yRef = Y.toPurl().toString();
+        assertTrue(deps.get(yRef).contains(xRef), "y reaches x past both carriers: " + deps.get(yRef));
+        assertEquals(List.of(yRef), deps.get(MAIN_REF));
+    }
+
+    @Test
+    void shippedInstanceMakesMergedComponentShipped() {
+        PackageComponent zip = carrier();
+        PackageComponent shipped = PackageComponent.of(ZIP, "dist/tools-1.0.zip", "hzip");
+
+        Bom bom = new BomRenderer().render(modelOf(List.of(zip, shipped)));
+
+        Component merged = topLevel(bom, "tools");
+        assertNull(merged.getScope(), "one instance is shipped");
+        assertEquals("dist/tools-1.0.zip", merged.getEvidence().getOccurrences().get(0).getLocation());
+    }
+
     @Test
     void edgesConnectSpecificCopies() {
         // top level y -> x; a war ships its own y -> x

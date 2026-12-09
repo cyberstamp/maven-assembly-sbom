@@ -123,27 +123,43 @@ class ArchiveAnalyzer {
         }
 
         /**
-         * Derives the common unpack prefix from matched entries.
+         * Derives the directory the archive was unpacked into: the one prefix
+         * {@code D} such that every matched entry sits at {@code D} followed
+         * by its path inside the archive, i.e. the archive's root landed at
+         * {@code D} with its layout intact.
          *
-         * @return the prefix (with trailing slash), or {@code null}
+         * <p>
+         * There is no such directory, and the archive only carried files into
+         * the assembly, when a matched entry does not keep its path inside the
+         * archive (e.g. a wrapper directory was dropped, or the entry was
+         * moved), when two entries disagree on the prefix, or when the prefix
+         * is the assembly root: there the archive's files sit among
+         * everything else rather than in a directory of their own.
+         * </p>
+         *
+         * @return the prefix (with trailing slash), or {@code null} when the
+         *         archive is not present as a directory
          */
         String computeUnpackPrefix() {
             String prefix = null;
             for (FileEntry entry : matchedArchiveEntries) {
                 List<String> zipNames = hashToZipEntryNames.get(entry.hash());
                 if (zipNames == null) {
-                    continue;
+                    return null;
                 }
                 String entryPrefix = null;
                 for (String zipName : zipNames) {
                     if (entry.archivePath().endsWith(zipName)) {
-                        entryPrefix = entry.archivePath().substring(
+                        String candidate = entry.archivePath().substring(
                                 0, entry.archivePath().length() - zipName.length());
-                        break;
+                        if (candidate.isEmpty() || candidate.endsWith("/")) {
+                            entryPrefix = candidate;
+                            break;
+                        }
                     }
                 }
                 if (entryPrefix == null) {
-                    continue;
+                    return null;
                 }
                 if (prefix == null) {
                     prefix = entryPrefix;
@@ -151,7 +167,7 @@ class ArchiveAnalyzer {
                     return null;
                 }
             }
-            return prefix;
+            return prefix == null || prefix.isEmpty() ? null : prefix;
         }
     }
 
@@ -747,12 +763,23 @@ class ArchiveAnalyzer {
 
             matchedArtifacts.add(artifact);
             String occurrence = scan.computeUnpackPrefix();
+            ComponentId parent;
             if (occurrence == null) {
-                log.debug("Could not determine unpack prefix for {}", artifact);
+                // The archive only carried files into the assembly: it is
+                // described, with the hash of the artifact it is, but not
+                // shipped.
+                log.debug("{} is not present as a directory: recording it as a carrier of its files", artifact);
+                parent = content.addMavenEntry(
+                        MavenArtifactCoords.of(artifact), null, hashIndex.hashOf(artifact),
+                        Identification.unpackedContentMatch(), true).id();
+                content.markCarrier(parent);
+            } else {
+                // Present as a directory: the archive's hash describes bytes
+                // that are not shipped.
+                parent = content.addMavenEntry(
+                        MavenArtifactCoords.of(artifact), occurrence, null,
+                        Identification.unpackedContentMatch(), true).id();
             }
-            ComponentId parent = content.addMavenEntry(
-                    MavenArtifactCoords.of(artifact), occurrence, hashIndex.hashOf(artifact),
-                    Identification.unpackedContentMatch(), true).id();
 
             Map<String, Artifact> nestedArtifactsByHash = buildNestedArtifactHashMap(artifact);
 
@@ -762,6 +789,10 @@ class ArchiveAnalyzer {
                         parent, matchedArtifacts, content);
                 if (identified) {
                     unmatchedByPath.remove(archiveEntry.archivePath());
+                } else if (occurrence == null) {
+                    // a file the carrier brought: whatever it ends up as
+                    // (identified later, or a file component) came from it
+                    content.addCarriedPath(parent, archiveEntry.archivePath());
                 }
                 entriesByHash.remove(archiveEntry.hash());
             }
@@ -1670,6 +1701,12 @@ class ArchiveAnalyzer {
         // file's archive path so they nest under that file's component.
         private final Map<String, List<ArtifactCoords>> fileNestedByPath = new LinkedHashMap<>();
         private final List<DiscoveredSbom> discoveredSboms = new ArrayList<>();
+        // Top-level copies of archives that only carried files into the
+        // assembly (see markCarrier).
+        private final Set<ComponentId> carriers = new HashSet<>();
+        // Paths of the files each carrier brought that were not identified
+        // while it was detected, in registration order.
+        private final Map<ComponentId, List<String>> carriedPaths = new LinkedHashMap<>();
         // Whether built components carry their Identification.
         private final boolean identityEvidence;
 
@@ -1788,6 +1825,35 @@ class ArchiveAnalyzer {
         }
 
         /**
+         * Marks a top-level copy as an archive that only carried files into
+         * the assembly: its files were unpacked among others rather than into
+         * a directory of its own, so the archive itself is not shipped. It is
+         * built {@link PackageComponent#excluded() excluded}, and the copies
+         * registered as nested in it are built at the top level instead, each
+         * with a {@link DependencyEdge} from the carrier recording where it
+         * came from.
+         *
+         * @param id the id of the top-level copy
+         */
+        void markCarrier(ComponentId id) {
+            carriers.add(id);
+        }
+
+        /**
+         * Records that a carrier brought the file at {@code archivePath}
+         * without the file being identified at the time. Whatever top-level
+         * component the file ends up as (a library identified later, e.g.
+         * from its pom.properties, or a file component) gets a
+         * {@link DependencyEdge} from the carrier.
+         *
+         * @param carrier the id of the carrier's top-level copy
+         * @param archivePath the file's path in the archive
+         */
+        void addCarriedPath(ComponentId carrier, String archivePath) {
+            carriedPaths.computeIfAbsent(carrier, k -> new ArrayList<>()).add(archivePath);
+        }
+
+        /**
          * Records a file no artifact was identified for.
          *
          * @param entry the file
@@ -1859,6 +1925,13 @@ class ArchiveAnalyzer {
          * <li>each {@code NestedMavenEntry} → a {@link PackageComponent} nested
          * under the copy its {@code parent} id names; containment is never a
          * {@link DependencyEdge}</li>
+         * <li>a {@link #markCarrier carrier} → an
+         * {@link PackageComponent#excluded() excluded} top-level
+         * {@link PackageComponent}; it contains nothing, so the entries
+         * registered as nested in it → top-level {@link PackageComponent}s,
+         * each with a {@link DependencyEdge} from the carrier, and so does the
+         * top-level component at each of its {@link #addCarriedPath carried
+         * paths}</li>
          * <li>every built {@link PackageComponent} carries its entry's id</li>
          * <li>each file-nested artifact → a {@link PackageComponent} (no hash)
          * nested under the {@link FileComponent} at that path</li>
@@ -1882,7 +1955,18 @@ class ArchiveAnalyzer {
             List<AssemblyComponent> topLevel = new ArrayList<>(mavenEntries.size() + unmatchedFiles.size());
             // 1-2. Top-level PackageComponents (no licenses yet), each with the
             // copies nested under it.
+            List<DependencyEdge> carrierEdges = new ArrayList<>();
             for (MavenEntry entry : mavenEntries) {
+                if (carriers.contains(entry.id())) {
+                    topLevel.add(new PackageComponent(entry.artifactId(), entry.archivePath(), entry.hash(),
+                            List.of(), List.of(), entry.dependenciesKnown(),
+                            identityEvidence ? entry.identification() : null, entry.id(), List.of(), true));
+                    for (AssemblyComponent carried : buildNestedComponentsRecursively(entry.id(), childrenByParent)) {
+                        topLevel.add(carried);
+                        carrierEdges.add(new DependencyEdge(entry.id(), carried.id()));
+                    }
+                    continue;
+                }
                 topLevel.add(new PackageComponent(entry.artifactId(), entry.archivePath(), entry.hash(),
                         List.of(), buildNestedComponentsRecursively(entry.id(), childrenByParent),
                         entry.dependenciesKnown(), identityEvidence ? entry.identification() : null, entry.id()));
@@ -1904,9 +1988,14 @@ class ArchiveAnalyzer {
                         fileEntry.archivePath(), fileEntry.hash(), nestedPkgs));
             }
 
+            addCarriedPathEdges(topLevel, carrierEdges);
+
             AssemblyComponents model = new AssemblyComponents();
             for (AssemblyComponent comp : topLevel) {
                 model.addComponent(comp);
+            }
+            for (DependencyEdge edge : carrierEdges) {
+                model.addDependencyEdge(edge);
             }
 
             // 4. Discovered embedded SBOMs.
@@ -1915,6 +2004,40 @@ class ArchiveAnalyzer {
             }
 
             return model;
+        }
+
+        /**
+         * Adds an edge from each carrier to the top-level component at each
+         * of its carried paths. A path no top-level component sits at (e.g. a
+         * file an external SBOM claimed, or an SBOM file merged later) gets
+         * no edge.
+         *
+         * @param topLevel the built top-level components
+         * @param edges the edges to add to
+         */
+        private void addCarriedPathEdges(List<AssemblyComponent> topLevel, List<DependencyEdge> edges) {
+            if (carriedPaths.isEmpty()) {
+                return;
+            }
+            Map<String, ComponentId> byPath = new HashMap<>();
+            for (AssemblyComponent comp : topLevel) {
+                String path = comp instanceof PackageComponent pkg ? pkg.archivePath()
+                        : comp instanceof FileComponent file ? file.archivePath() : null;
+                if (path != null) {
+                    byPath.putIfAbsent(path, comp.id());
+                }
+            }
+            if (byPath.isEmpty()) {
+                return;
+            }
+            for (Map.Entry<ComponentId, List<String>> e : carriedPaths.entrySet()) {
+                for (String path : e.getValue()) {
+                    ComponentId carried = byPath.get(path);
+                    if (carried != null && !carried.equals(e.getKey())) {
+                        edges.add(new DependencyEdge(e.getKey(), carried));
+                    }
+                }
+            }
         }
 
         /**

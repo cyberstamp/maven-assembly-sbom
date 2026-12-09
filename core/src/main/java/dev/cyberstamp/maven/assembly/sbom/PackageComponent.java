@@ -28,10 +28,15 @@ import java.util.Objects;
  *        (defensively copied, a repeated pair dropped after its first
  *        occurrence; {@code null} becomes empty). One name may carry several
  *        values.
+ * @param excluded whether the component is not shipped: it is described
+ *        (e.g. an archive whose contents were unpacked across the assembly)
+ *        but none of its own bytes are present, so it is rendered with the
+ *        CycloneDX scope {@code excluded}. Every {@code with*} copy keeps it.
  */
 public record PackageComponent(PackageRef ref, String archivePath, String hash,
         List<LicenseInfo> licenses, List<AssemblyComponent> nested, boolean dependenciesKnown,
-        Identification identification, ComponentId id, List<ComponentProperty> properties)
+        Identification identification, ComponentId id, List<ComponentProperty> properties,
+        boolean excluded)
         implements
             AssemblyComponent {
 
@@ -48,6 +53,25 @@ public record PackageComponent(PackageRef ref, String archivePath, String hash,
         if (id == null) {
             id = ComponentId.generate();
         }
+    }
+
+    /**
+     * Creates a shipped (not {@link #excluded()}) component.
+     *
+     * @param ref the package identity; never {@code null}
+     * @param archivePath the path within the assembly, or {@code null}
+     * @param hash the content hash, or {@code null}
+     * @param licenses the attached licenses ({@code null} becomes empty)
+     * @param nested the nested components ({@code null} becomes empty)
+     * @param dependenciesKnown whether this component's dependencies are known
+     * @param identification how this component was identified, or {@code null}
+     * @param id the id of this copy, or {@code null} to generate one
+     * @param properties the attached properties ({@code null} becomes empty)
+     */
+    public PackageComponent(PackageRef ref, String archivePath, String hash,
+            List<LicenseInfo> licenses, List<AssemblyComponent> nested, boolean dependenciesKnown,
+            Identification identification, ComponentId id, List<ComponentProperty> properties) {
+        this(ref, archivePath, hash, licenses, nested, dependenciesKnown, identification, id, properties, false);
     }
 
     /**
@@ -174,7 +198,7 @@ public record PackageComponent(PackageRef ref, String archivePath, String hash,
             return this;
         }
         return new PackageComponent(ref, archivePath, hash, licenses, nested, dependenciesKnown,
-                identification, id, properties);
+                identification, id, properties, excluded);
     }
 
     /**
@@ -190,7 +214,7 @@ public record PackageComponent(PackageRef ref, String archivePath, String hash,
             return this;
         }
         return new PackageComponent(ref, archivePath, hash, licenses, nested, dependenciesKnown,
-                identification, id, properties);
+                identification, id, properties, excluded);
     }
 
     /**
@@ -206,7 +230,7 @@ public record PackageComponent(PackageRef ref, String archivePath, String hash,
             return this;
         }
         return new PackageComponent(ref, archivePath, hash, licenses, nested, known, identification, id,
-                properties);
+                properties, excluded);
     }
 
     /**
@@ -222,7 +246,7 @@ public record PackageComponent(PackageRef ref, String archivePath, String hash,
             return this;
         }
         return new PackageComponent(ref, archivePath, hash, licenses, nested, dependenciesKnown,
-                identification, id, properties);
+                identification, id, properties, excluded);
     }
 
     /**

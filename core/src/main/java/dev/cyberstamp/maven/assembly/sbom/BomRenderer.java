@@ -88,6 +88,15 @@ import org.cyclonedx.model.metadata.ToolInformation;
  * it, so for this purpose an edge from a nested component counts as an edge
  * from its top-level host.
  * </p>
+ * <p>
+ * A {@link PackageComponent#excluded() component that is not shipped} is
+ * rendered with the scope {@code excluded}. It keeps its edges, recording
+ * where its dependencies came from, but they do not reach them: each of its
+ * dependents also depends on its dependencies, and for the root's
+ * dependencies an edge from it does not count. What an archive only carried
+ * into the assembly is thereby reached without passing through a component
+ * that is not there.
+ * </p>
  */
 public class BomRenderer {
 
@@ -255,6 +264,10 @@ public class BomRenderer {
                         ctx.knownDependencies.add(existing);
                     }
                     appendOccurrence(existing, pkg.archivePath());
+                    if (!pkg.excluded()) {
+                        // one shipped instance makes the merged component shipped
+                        existing.setScope(null);
+                    }
                     applyIdentityIfAbsent(existing, pkg);
                     applyLicensesIfAbsent(existing, CycloneDxLicenses.toLicenseChoice(pkg.licenses()));
                     mergeProperties(existing, pkg.properties());
@@ -297,6 +310,9 @@ public class BomRenderer {
             comp.addHash(new Hash(ctx.hashAlgorithm, pkg.hash()));
         }
         comp.setEvidence(buildPackageEvidence(pkg));
+        if (pkg.excluded()) {
+            comp.setScope(Component.Scope.EXCLUDED);
+        }
         LicenseChoice licenses = CycloneDxLicenses.toLicenseChoice(pkg.licenses());
         applyLicensesIfAbsent(comp, licenses);
         if (!pkg.properties().isEmpty()) {
@@ -795,16 +811,18 @@ public class BomRenderer {
         // edge from a nested component is attributed to its top-level host.
         Map<Component, Component> hostOf = topLevelHosts(ctx.components);
         Map<Component, List<Component>> adjacency = new IdentityHashMap<>();
-        for (DependencyEdge edge : model.dependencyEdges()) {
-            Component parent = ctx.byId.get(edge.parent());
-            Component child = ctx.byId.get(edge.child());
-            if (parent == null || child == null) {
-                continue;
-            }
-            childRefsByParent.computeIfAbsent(parent, k -> new TreeSet<>()).add(child.getBomRef());
+        for (Map.Entry<Component, Set<Component>> e : resolveEdges(model, ctx).entrySet()) {
+            Component parent = e.getKey();
             Component host = hostOf.get(parent);
-            if (host != null) {
-                adjacency.computeIfAbsent(host, k -> new ArrayList<>()).add(child);
+            // an edge from a component that is not shipped does not reach
+            // its child: the child is reached from the component's own
+            // dependents (see resolveEdges), or from the root
+            boolean reaches = host != null && !isExcluded(parent) && !isExcluded(host);
+            for (Component child : e.getValue()) {
+                childRefsByParent.computeIfAbsent(parent, k -> new TreeSet<>()).add(child.getBomRef());
+                if (reaches) {
+                    adjacency.computeIfAbsent(host, k -> new ArrayList<>()).add(child);
+                }
             }
         }
 
@@ -838,6 +856,93 @@ public class BomRenderer {
         }
         dependencies.sort(Comparator.comparing(Dependency::getRef));
         bom.setDependencies(dependencies);
+    }
+
+    /**
+     * Resolves the model's edges to rendered components and links each
+     * {@link Component.Scope#EXCLUDED excluded} component's dependents to its
+     * dependencies: a component that is not shipped (e.g. an archive that
+     * only carried files into the assembly) keeps its edges, recording where
+     * its dependencies came from, but what it brought is reached through
+     * whatever depends on it. Excluded components depending on one another
+     * are followed until nothing more is added.
+     *
+     * <p>
+     * An edge naming an id that is not in the model is skipped, and so is a
+     * linked edge from a component to itself.
+     * </p>
+     *
+     * @param model the model whose edges to resolve
+     * @param ctx the rendering state, with every component rendered
+     * @return the children of every component an edge starts from;
+     *         identity-keyed
+     */
+    private static Map<Component, Set<Component>> resolveEdges(AssemblyComponents model, RenderContext ctx) {
+        Map<Component, Set<Component>> children = new IdentityHashMap<>();
+        Map<Component, Set<Component>> parents = new IdentityHashMap<>();
+        for (DependencyEdge edge : model.dependencyEdges()) {
+            Component parent = ctx.byId.get(edge.parent());
+            Component child = ctx.byId.get(edge.child());
+            if (parent != null && child != null) {
+                addEdge(parent, child, children, parents);
+            }
+        }
+        Deque<Component> pending = new ArrayDeque<>();
+        for (Component c : children.keySet()) {
+            if (isExcluded(c) && parents.containsKey(c)) {
+                pending.add(c);
+            }
+        }
+        while (!pending.isEmpty()) {
+            Component excluded = pending.poll();
+            for (Component parent : List.copyOf(parents.getOrDefault(excluded, Set.of()))) {
+                for (Component child : List.copyOf(children.getOrDefault(excluded, Set.of()))) {
+                    if (child != parent && addEdge(parent, child, children, parents) && isExcluded(parent)) {
+                        // the excluded parent's own dependents need the new child too
+                        pending.add(parent);
+                    }
+                }
+            }
+        }
+        return children;
+    }
+
+    /**
+     * Records the edge {@code parent -> child} once, in the forward index
+     * ({@code children}, the edge set itself) and in the reverse index
+     * ({@code parents}, used to find an excluded component's dependents). The
+     * reverse index is updated only when the edge is new, so the two always
+     * hold the same edges.
+     *
+     * @param parent the depending component
+     * @param child the component it depends on
+     * @param children each component's dependencies, updated in place
+     * @param parents each component's dependents, updated in place
+     * @return {@code true} if the edge was new, {@code false} if it was
+     *         already recorded
+     */
+    private static boolean addEdge(Component parent, Component child,
+            Map<Component, Set<Component>> children, Map<Component, Set<Component>> parents) {
+        boolean added = children.computeIfAbsent(parent, k -> newIdentitySet()).add(child);
+        if (added) {
+            parents.computeIfAbsent(child, k -> newIdentitySet()).add(parent);
+        }
+        return added;
+    }
+
+    /**
+     * A set of components compared by identity: components compare by value,
+     * and two copies of an artifact may be equal.
+     */
+    private static Set<Component> newIdentitySet() {
+        return Collections.newSetFromMap(new IdentityHashMap<>());
+    }
+
+    /**
+     * Whether a component is not shipped.
+     */
+    private static boolean isExcluded(Component c) {
+        return c.getScope() == Component.Scope.EXCLUDED;
     }
 
     /**

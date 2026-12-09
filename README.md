@@ -426,8 +426,11 @@ When no SPDX match is found, the raw license name and URL from the POM are prese
 
 When an assembly descriptor unpacks an artifact (e.g., a WAR with `<unpack>true</unpack>`), the handler detects the unpacked content by comparing SHA-256 hashes of the artifact's internal entries against the archive entries.
 
-- The unpacked artifact is added as a single **library** component.
-- Individual files from the unpacked archive that can be identified are **not** listed as separate file components — they appear as nested **library** components.
+What the artifact becomes depends on where its content landed, not on its type:
+
+- **Exploded** — every matched entry sits at one directory followed by its path inside the archive (e.g. `app.war!/WEB-INF/lib/a.jar` at `deployments/app.war/WEB-INF/lib/a.jar`). The archive is shipped as that directory: a single **library** component whose occurrence is the directory (`deployments/app.war/`), with no hash, since the archive's hash describes bytes that are not shipped.
+- **Carrier** — the archive's files were spread among others: a wrapper directory was dropped, an entry was moved, or the archive was laid out at the root of the assembly. No directory is the archive, so it only carried files into the assembly. It is added as a **library** component with the scope `excluded`, keeping the artifact's hash and no occurrence. The components its files became — JARs identified among them, and files that remain **file** components — are top-level components with a dependency edge from it, recording where they came from (see [Dependency Graph](#dependency-graph)).
+- Individual files from an exploded archive that can be identified are **not** listed as separate file components — they appear as nested **library** components.
 - Files that cannot be identified remain as **file** components.
 - Nested JARs within the unpacked archive (e.g., JARs in a WAR's `WEB-INF/lib/`) are identified as separate **library** components with proper Maven PURLs.
 
@@ -451,6 +454,7 @@ The BOM includes a CycloneDX dependency graph reflecting the module's own Maven 
 
 - **Direct vs. transitive** — the graph preserves the Maven dependency hierarchy. Transitive dependencies are connected through their parent, not listed as direct dependencies of the main component.
 - **Only the module is resolved** — the module's resolution uses the POM of the build being run. Unpacked WARs and overlays are not resolved, since their published POM may differ from the one their build used: the JARs identified inside them have unknown dependencies, unless the archive carries its own SBOM, which supplies them when it is merged.
+- **Components that are not shipped** — an `excluded` component (an archive that only carried files into the assembly) keeps its edges, but what it depends on is reached without passing through it: each of its dependents also depends on its dependencies. Only when nothing depends on the excluded component itself (it is a direct dependency of the main component) does a dependency with no other dependent become a direct dependency of the main component.
 - **Containment is not a dependency** — a component nested inside another (a JAR in an unpacked WAR, a dependency bundled in a shaded JAR) is expressed by nesting only, never by a dependency edge from its parent.
 - **Unknown dependencies** — a component whose dependencies were never resolved has no dependency entry, since an empty entry would declare that it has none. This applies to artifacts bundled in a shaded JAR, to JARs inside unpacked archives, and to JARs identified from their `pom.properties`, a detected SBOM or a remote lookup rather than as project dependencies. If the module's resolution fails, its artifacts have unknown dependencies too.
 - **Several copies of an artifact** — when the same artifact ships more than once (e.g. at the top level and inside a WAR, or bundled in a shaded JAR), each copy is a separate component with its own bom-ref: the first top-level copy keeps the artifact's purl, and the others get `#2`, `#3`, ... appended (top-level components first, then nested ones level by level). Dependency edges connect specific copies: the module's resolution reaches only the module's own copies, never a copy inside another archive.
